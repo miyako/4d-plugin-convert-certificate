@@ -13,3 +13,5 @@
 // --- Convert
 void P12_TO_PEM(sLONG_PTR *pResult, PackagePtr pParams);
 void MAKE_CERTIFICATE(sLONG_PTR *pResult, PackagePtr pParams);
+void CERTIFICATE_TO_TEXT(sLONG_PTR *pResult, PackagePtr pParams);
+void PARSE_CERTIFICATE(sLONG_PTR *pResult, PackagePtr pParams);

@@ -52,18 +52,24 @@ void CommandDispatcher (PA_long32 pProcNum, sLONG_PTR *pResult, PackagePtr pPara
 			MAKE_CERTIFICATE(pResult, pParams);
 			break;
 
+		case 3 :
+			CERTIFICATE_TO_TEXT(pResult, pParams);
+			break;
+
+		case 4 :
+			PARSE_CERTIFICATE(pResult, pParams);
+			break;
+
 	}
 }
 
 // ------------------------------------ Convert -----------------------------------
 
+// an empty result clears the output variable, as documented
 static void setTextFromString(C_TEXT &text, const std::string &str)
 {
-	if(str.size())
-	{
-		CUTF8String u8((const uint8_t *)str.data(), str.size());
-		text.setUTF8String(&u8);
-	}
+	CUTF8String u8((const uint8_t *)str.data(), str.size());
+	text.setUTF8String(&u8);
 }
 
 void MAKE_CERTIFICATE(sLONG_PTR *pResult, PackagePtr pParams)
@@ -145,4 +151,56 @@ void P12_TO_PEM(sLONG_PTR *pResult, PackagePtr pParams)
 	
 	Param3.toParamAtIndex(pParams, 3);
 	Param4.toParamAtIndex(pParams, 4);
+}
+
+// ------------------------------------ Inspect -----------------------------------
+
+void CERTIFICATE_TO_TEXT(sLONG_PTR *pResult, PackagePtr pParams)
+{
+	C_TEXT Param1;
+	C_TEXT Param2;
+
+	Param1.fromParamAtIndex(pParams, 1);
+
+	CUTF8String certificate;
+	Param1.copyUTF8String(&certificate);
+
+	std::string text;
+
+	cert_to_text(std::string((const char *)certificate.data(), certificate.size()), text);
+
+	setTextFromString(Param2, text);
+
+	Param2.toParamAtIndex(pParams, 2);
+}
+
+void PARSE_CERTIFICATE(sLONG_PTR *pResult, PackagePtr pParams)
+{
+	C_TEXT Param1;
+	ARRAY_TEXT Param2;
+	ARRAY_TEXT Param3;
+
+	Param1.fromParamAtIndex(pParams, 1);
+
+	CUTF8String certificate;
+	Param1.copyUTF8String(&certificate);
+
+	cert_subject_t fields;
+
+	cert_parse(std::string((const char *)certificate.data(), certificate.size()), fields);
+
+	//the output arrays replace whatever the caller passed, element 0 included
+	Param2.setSize(0);
+	Param3.setSize(0);
+
+	for(size_t i = 0; i < fields.size(); ++i)
+	{
+		CUTF8String name((const uint8_t *)fields[i].first.data(), fields[i].first.size());
+		CUTF8String value((const uint8_t *)fields[i].second.data(), fields[i].second.size());
+		Param2.appendUTF8String(&name);
+		Param3.appendUTF8String(&value);
+	}
+
+	Param2.toParamAtIndex(pParams, 2);
+	Param3.toParamAtIndex(pParams, 3);
 }

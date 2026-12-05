@@ -11,6 +11,16 @@
             "theme": "Convert",
             "syntax": "MAKE CERTIFICATE(&L;&L;&L;&Y;&Y;&T;&T;&T;&T)",
             "threadSafe": true
+        },
+        {
+            "theme": "Convert",
+            "syntax": "CERTIFICATE TO TEXT(&T;&T)",
+            "threadSafe": true
+        },
+        {
+            "theme": "Convert",
+            "syntax": "PARSE CERTIFICATE(&T;&Y;&Y)",
+            "threadSafe": true
         }
     ]
 }

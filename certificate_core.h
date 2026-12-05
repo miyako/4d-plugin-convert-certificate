@@ -18,7 +18,9 @@
 #define OPENSSL_NO_DEPRECATED
 #endif
 
+#include "openssl/asn1.h"
 #include "openssl/bio.h"
+#include "openssl/bn.h"
 #include "openssl/core_names.h"
 #include "openssl/encoder.h"
 #include "openssl/err.h"
@@ -29,7 +31,9 @@
 #include "openssl/provider.h"
 #include "openssl/rsa.h"
 #include "openssl/x509.h"
+#include "openssl/x509v3.h"
 
+#include <cstdio>
 #include <string>
 #include <vector>
 #include <utility>
@@ -45,6 +49,12 @@
 
 // largest RSA modulus OpenSSL accepts (OPENSSL_RSA_MAX_MODULUS_BITS)
 #define CERT_RSA_MAX_BITS 16384
+
+// the name flags the openssl command line uses by default, so subjects and
+// issuers are printed as `C=JP, ST=Tokyo, CN=example.com`
+#define CERT_NAME_FLAGS (XN_FLAG_SEP_CPLUS_SPC | XN_FLAG_FN_SN \
+	| ASN1_STRFLGS_ESC_CTRL | ASN1_STRFLGS_UTF8_CONVERT \
+	| ASN1_STRFLGS_DUMP_UNKNOWN | ASN1_STRFLGS_DUMP_DER)
 
 typedef std::vector< std::pair<std::string, std::string> > cert_subject_t;
 
@@ -384,6 +394,300 @@ static bool cert_p12_to_pem(const void *data,
 	}
 	ERR_clear_error();
 	return ok;
+}
+
+// --------------------------------- Inspect -----------------------------------
+
+// X.509 certificate from PEM text, or from DER data when there is no PEM
+// header. Returns NULL for empty or invalid input.
+static X509 *cert_read_x509(const std::string &data)
+{
+	if(data.empty() || (data.size() > 0x7FFFFFFF)) return NULL;
+
+	X509 *cert = NULL;
+	BIO *bio = BIO_new_mem_buf(data.data(), (int)data.size());
+	if(bio)
+	{
+		cert = PEM_read_bio_X509(bio, NULL, NULL, NULL);
+		BIO_free(bio);
+	}
+	if(!cert)
+	{
+		ERR_clear_error();
+		const unsigned char *p = (const unsigned char *)data.data();
+		cert = d2i_X509(NULL, &p, (long)data.size());
+		ERR_clear_error();
+	}
+	return cert;
+}
+
+// "C=JP, ST=Tokyo, CN=example.com", the one-line form of openssl x509
+static std::string cert_name_to_string(const X509_NAME *name)
+{
+	std::string out;
+	if(name)
+	{
+		BIO *bio = BIO_new(BIO_s_mem());
+		if(bio)
+		{
+			if(X509_NAME_print_ex(bio, name, 0, CERT_NAME_FLAGS) >= 0)
+			{
+				cert_bio_to_string(bio, out);
+			}
+			BIO_free(bio);
+		}
+	}
+	return out;
+}
+
+// serial number as uppercase hex, no leading zeros: openssl x509 form
+static std::string cert_serial_to_string(const X509 *cert)
+{
+	std::string out;
+	const ASN1_INTEGER *serial = X509_get0_serialNumber(cert);
+	BIGNUM *bn = serial ? ASN1_INTEGER_to_BN(serial, NULL) : NULL;
+	if(bn)
+	{
+		char *hex = BN_bn2hex(bn);
+		if(hex)
+		{
+			out.assign(hex);
+			OPENSSL_free(hex);
+		}
+		BN_free(bn);
+	}
+	return out;
+}
+
+// "Jun 25 21:21:32 2018 GMT", what ASN1_TIME_print writes
+static std::string cert_time_to_string(const ASN1_TIME *time)
+{
+	std::string out;
+	if(time)
+	{
+		BIO *bio = BIO_new(BIO_s_mem());
+		if(bio)
+		{
+			if(ASN1_TIME_print(bio, time) == 1)
+			{
+				cert_bio_to_string(bio, out);
+			}
+			BIO_free(bio);
+		}
+	}
+	return out;
+}
+
+// "AD:97:61:...", uppercase, colon separated: openssl x509 -fingerprint
+static std::string cert_fingerprint_to_string(const X509 *cert, const EVP_MD *md)
+{
+	std::string out;
+	unsigned char digest[EVP_MAX_MD_SIZE];
+	unsigned int length = 0;
+	if(X509_digest(cert, md, digest, &length) == 1)
+	{
+		static const char hexDigits[] = "0123456789ABCDEF";
+		for(unsigned int i = 0; i < length; ++i)
+		{
+			if(i) out += ":";
+			out += hexDigits[digest[i] >> 4];
+			out += hexDigits[digest[i] & 0x0F];
+		}
+	}
+	return out;
+}
+
+static std::string cert_asn1_string_to_utf8(const ASN1_STRING *str)
+{
+	std::string out;
+	unsigned char *utf8 = NULL;
+	int length = ASN1_STRING_to_UTF8(&utf8, str);
+	if(length >= 0)
+	{
+		out.assign((const char *)utf8, (size_t)length);
+		OPENSSL_free(utf8);
+	}
+	return out;
+}
+
+// first emailAddress of the subject, empty if there is none
+static std::string cert_subject_email(const X509 *cert)
+{
+	std::string out;
+	const X509_NAME *subject = X509_get_subject_name(cert);
+	int index = -1;
+	while(subject && ((index = X509_NAME_get_index_by_NID(subject, NID_pkcs9_emailAddress, index)) >= 0))
+	{
+		const X509_NAME_ENTRY *entry = X509_NAME_get_entry(subject, index);
+		if(entry)
+		{
+			out = cert_asn1_string_to_utf8(X509_NAME_ENTRY_get_data(entry));
+			if(out.size()) break;
+		}
+	}
+	return out;
+}
+
+static std::string cert_ip_to_string(const ASN1_OCTET_STRING *address)
+{
+	std::string out;
+	if(address)
+	{
+		int length = ASN1_STRING_length(address);
+		const unsigned char *data = ASN1_STRING_get0_data(address);
+		char buf[16];
+		if(length == 4)
+		{
+			std::snprintf(buf, sizeof(buf), "%u.%u.%u.%u", data[0], data[1], data[2], data[3]);
+			out = buf;
+		}
+		else if(length == 16)
+		{
+			//full form, without the "::" compression of inet_ntop
+			for(int i = 0; i < 16; i += 2)
+			{
+				std::snprintf(buf, sizeof(buf), "%02X%02X", data[i], data[i + 1]);
+				if(i) out += ":";
+				out += buf;
+			}
+		}
+	}
+	return out;
+}
+
+// "DNS:a.example.com, IP Address:1.2.3.4", empty when the extension is absent
+static std::string cert_subject_alt_name(const X509 *cert)
+{
+	std::string out;
+	GENERAL_NAMES *names = (GENERAL_NAMES *)X509_get_ext_d2i(cert, NID_subject_alt_name, NULL, NULL);
+	if(names)
+	{
+		int count = sk_GENERAL_NAME_num(names);
+		for(int i = 0; i < count; ++i)
+		{
+			const GENERAL_NAME *name = sk_GENERAL_NAME_value(names, i);
+			std::string item;
+			switch(name->type)
+			{
+				case GEN_DNS:
+					item = "DNS:" + cert_asn1_string_to_utf8(name->d.dNSName);
+					break;
+				case GEN_EMAIL:
+					item = "email:" + cert_asn1_string_to_utf8(name->d.rfc822Name);
+					break;
+				case GEN_URI:
+					item = "URI:" + cert_asn1_string_to_utf8(name->d.uniformResourceIdentifier);
+					break;
+				case GEN_IPADD:
+					item = "IP Address:" + cert_ip_to_string(name->d.iPAddress);
+					break;
+				default:
+					break;
+			}
+			if(item.size())
+			{
+				if(out.size()) out += ", ";
+				out += item;
+			}
+		}
+		GENERAL_NAMES_free(names);
+	}
+	ERR_clear_error();
+	return out;
+}
+
+// modulus of an RSA public key as uppercase hex, empty for any other key type
+static std::string cert_modulus_to_string(EVP_PKEY *key)
+{
+	std::string out;
+	BIGNUM *modulus = NULL;
+	if(EVP_PKEY_get_bn_param(key, OSSL_PKEY_PARAM_RSA_N, &modulus) > 0)
+	{
+		char *hex = BN_bn2hex(modulus);
+		if(hex)
+		{
+			out.assign(hex);
+			OPENSSL_free(hex);
+		}
+	}
+	BN_free(modulus);
+	return out;
+}
+
+// the printout of `openssl x509 -noout -text`. text is set only on success.
+static bool cert_to_text(const std::string &data, std::string &text)
+{
+	bool ok = false;
+	X509 *cert = cert_read_x509(data);
+	if(cert)
+	{
+		BIO *bio = BIO_new(BIO_s_mem());
+		if(bio)
+		{
+			if(X509_print_ex(bio, cert, CERT_NAME_FLAGS, 0))
+			{
+				ok = cert_bio_to_string(bio, text);
+			}
+			BIO_free(bio);
+		}
+		X509_free(cert);
+	}
+	ERR_clear_error();
+	return ok;
+}
+
+// name/value pairs of the certificate, in the documented order. values that
+// the certificate doesn't have (emailAddress, subjectAltName, modulus) are
+// empty strings. fields is set only on success.
+static bool cert_parse(const std::string &data, cert_subject_t &fields)
+{
+	X509 *cert = cert_read_x509(data);
+	if(!cert)
+	{
+		ERR_clear_error();
+		return false;
+	}
+
+	cert_subject_t result;
+	char version[16];
+	std::snprintf(version, sizeof(version), "%d", (int)X509_get_version(cert) + 1);
+	result.push_back(std::make_pair(std::string("version"), std::string(version)));
+	result.push_back(std::make_pair(std::string("serial"), cert_serial_to_string(cert)));
+	result.push_back(std::make_pair(std::string("subject"), cert_name_to_string(X509_get_subject_name(cert))));
+	result.push_back(std::make_pair(std::string("issuer"), cert_name_to_string(X509_get_issuer_name(cert))));
+	result.push_back(std::make_pair(std::string("emailAddress"), cert_subject_email(cert)));
+	result.push_back(std::make_pair(std::string("notBefore"), cert_time_to_string(X509_get0_notBefore(cert))));
+	result.push_back(std::make_pair(std::string("notAfter"), cert_time_to_string(X509_get0_notAfter(cert))));
+	const char *signature = OBJ_nid2ln(X509_get_signature_nid(cert));
+	result.push_back(std::make_pair(std::string("signatureAlgorithm"), signature ? std::string(signature) : std::string()));
+	result.push_back(std::make_pair(std::string("subjectAltName"), cert_subject_alt_name(cert)));
+
+	std::string publicKey, modulus;
+	EVP_PKEY *key = X509_get_pubkey(cert);
+	if(key)
+	{
+		BIO *bio = BIO_new(BIO_s_mem());
+		if(bio)
+		{
+			//SubjectPublicKeyInfo, "BEGIN PUBLIC KEY"
+			if(PEM_write_bio_PUBKEY(bio, key))
+			{
+				cert_bio_to_string(bio, publicKey);
+			}
+			BIO_free(bio);
+		}
+		modulus = cert_modulus_to_string(key);
+		EVP_PKEY_free(key);
+	}
+	result.push_back(std::make_pair(std::string("publicKey"), publicKey));
+	result.push_back(std::make_pair(std::string("modulus"), modulus));
+	result.push_back(std::make_pair(std::string("fingerprintSHA1"), cert_fingerprint_to_string(cert, EVP_sha1())));
+	result.push_back(std::make_pair(std::string("fingerprintSHA256"), cert_fingerprint_to_string(cert, EVP_sha256())));
+
+	fields.swap(result);
+	X509_free(cert);
+	ERR_clear_error();
+	return true;
 }
 
 #endif /* CERTIFICATE_CORE_H */

@@ -19,12 +19,16 @@ Convert P12 (PFX, PKCS#12) format certificate to PEM
 
 # Convert certificate
 
-Converts a PKCS#12 file (`.p12`, `.pfx`) into a PEM certificate and a PEM private key, and creates an RSA key pair, a certificate signing request and a self-signed certificate. All the work is done by OpenSSL 3.5.9 (LTS), built from source and linked statically into the plugin, so nothing needs to be installed on the machine. (Up to `2.0.0` the plugin used OpenSSL 1.1.0g.) Every result is returned as PEM `Text` in an output parameter; neither command has a function result.
+Converts a PKCS#12 file (`.p12`, `.pfx`) into a PEM certificate and a PEM private key, creates an RSA key pair, a certificate signing request and a self-signed certificate, and decodes a certificate into its fields or into the text that `openssl x509` prints. All the work is done by OpenSSL 3.5.9 (LTS), built from source and linked statically into the plugin, so nothing needs to be installed on the machine. (Up to `2.0.0` the plugin used OpenSSL 1.1.0g.) Every result is returned in an output parameter; no command has a function result.
 
 | Command | Returns | Purpose |
 |---|---|---|
 | [P12 TO PEM](#p12-to-pem) | certificate and private key (`Text`, PEM) | Extract the certificate and the private key from a PKCS#12 `BLOB`. |
 | [MAKE CERTIFICATE](#make-certificate) | request, certificate, public key, private key (`Text`, PEM) | Generate a new RSA key pair, a signing request and a self-signed certificate. |
+| [CERTIFICATE TO TEXT](#certificate-to-text) | text (`Text`) | The complete printout of `openssl x509 -noout -text`. |
+| [PARSE CERTIFICATE](#parse-certificate) | names and values (two `Text` arrays) | Read individual fields: subject, issuer, serial, dates, fingerprints, public key, … |
+
+[CERTIFICATE TO TEXT](#certificate-to-text) and [PARSE CERTIFICATE](#parse-certificate) are in the source tree but not in the published `2.1.0` release.
 
 **Platforms:** macOS 11.5 or later, Windows 64-bit.
 
@@ -32,12 +36,12 @@ Converts a PKCS#12 file (`.p12`, `.pfx`) into a PEM certificate and a PEM privat
 
 ## Requirements & platform notes
 
-- **Failure is silent.** Neither command raises a 4D error or sets `OK`. When something goes wrong (wrong password, invalid data, unknown field name, …) the affected output parameters are returned as empty strings. Test the outputs with `Length` before using them.
-- **Private keys are returned unencrypted.** Both commands return the private key as a plain PEM block with no passphrase (`-----BEGIN RSA PRIVATE KEY-----`, PKCS#1, for an RSA key), even [P12 TO PEM](#p12-to-pem), where you pass a password. Treat the text like a password: don't log it, and protect any file you write it to.
+- **Failure is silent.** No command raises a 4D error or sets `OK`. When something goes wrong (wrong password, invalid data, unknown field name, text that is not a certificate, …) the affected output parameters are returned empty: empty text, or arrays with no elements. Test the outputs with `Length` before using them.
+- **Private keys are returned unencrypted.** The commands that produce a private key return it as a plain PEM block with no passphrase (`-----BEGIN RSA PRIVATE KEY-----`, PKCS#1, for an RSA key), even [P12 TO PEM](#p12-to-pem), where you pass a password. Treat the text like a password: don't log it, and protect any file you write it to.
 - **Key types.** [MAKE CERTIFICATE](#make-certificate) always creates an RSA key. [P12 TO PEM](#p12-to-pem) exports any key type (RSA, EC, Ed25519, …); see its description for the PEM format of each (from `2.1.0`; up to `2.0.0` it returned an empty key for anything but RSA).
 - **Legacy algorithms.** OpenSSL 3 moved old algorithms (MDC2, RC2, RC4, single DES, …) into its *legacy* provider. The plugin loads it at startup (built in, nothing to install), so the `MDC2` digest and PKCS#12 files encrypted with RC2 or RC4 (exported by older tools) still work.
 - **All parameters are mandatory.** There are no optional forms; pass a variable for every output parameter.
-- **Thread-safe.** Both commands are declared thread-safe in the plugin manifest and can be called from preemptive processes.
+- **Thread-safe.** All commands are declared thread-safe in the plugin manifest and can be called from preemptive processes.
 - **Apple silicon.** Releases from `2.1.0` are universal (`arm64` + `x86_64`). The published `2.0.0` build contains an Intel (`x86_64`) binary only, so on Apple silicon it needs 4D running under Rosetta.
 
 ---
@@ -206,6 +210,136 @@ End if
 
 ---
 
+## CERTIFICATE TO TEXT
+
+### Syntax
+
+```4d
+CERTIFICATE TO TEXT (certificate ; text)
+```
+
+| Parameter | Type | Description |
+|---|---|---|
+| `certificate` | Text | → Certificate in PEM format (a `-----BEGIN CERTIFICATE-----` block), or the raw DER content |
+| `text` | Text | ← The printout of `openssl x509 -noout -text` |
+| Result | — | None: the text is returned in `text` |
+
+### Description
+
+`CERTIFICATE TO TEXT` decodes the certificate and returns the report that `openssl x509 -in cert.pem -noout -text` prints: version, serial number, signature algorithm, issuer, validity, subject, public key information, the X.509v3 extensions (Subject Alternative Name, basic constraints, key usage, …) and the signature value.
+
+- The output is **not** translated or reformatted by the plugin: it is the same text OpenSSL 3.5.9 produces, including the alignment and the hexadecimal dumps. One difference from certificates dumped by *newer* OpenSSL versions (4.x): the public key and the signature are laid out as OpenSSL 3 lays them out.
+- PEM input is detected by the `-----BEGIN CERTIFICATE-----` header. Anything else is parsed as DER (binary), so text that holds the certificate's bytes without the PEM armor also works; PEM text is the normal case, because 4D `Text` is Unicode.
+- The certificate is only decoded, not validated: an expired certificate, a self-signed one or one with a broken chain still produces the full report. Checking the signature, the chain or the host name is up to you (or to 4D, for the web server).
+- If `certificate` holds no X.509 certificate (empty text, random text, a private key, a CSR, …), `text` is returned empty.
+
+### Example
+
+```4d
+var $cert; $text : Text
+
+$cert:=[Certificates]certificate  // PEM text
+
+CERTIFICATE TO TEXT($cert; $text)
+
+If (Length($text)=0)
+	ALERT("The stored certificate can't be decoded.")
+Else
+	TEXT TO DOCUMENT(Get 4D folder(Database folder)+"certificate.txt"; $text; "us-ascii"; Document with LF)
+End if
+```
+
+To inspect a `.p12` file without writing it to disk, extract the certificate first:
+
+```4d
+DOCUMENT TO BLOB($path; $pfx)
+P12 TO PEM($pfx; $password; $cert; $key)
+CERTIFICATE TO TEXT($cert; $text)
+```
+
+The report is meant for reading, logging and support. Parse it only as a last resort (the layout is OpenSSL's, not the plugin's); use [PARSE CERTIFICATE](#parse-certificate) to read individual values.
+
+---
+
+## PARSE CERTIFICATE
+
+### Syntax
+
+```4d
+PARSE CERTIFICATE (certificate ; names ; values)
+```
+
+| Parameter | Type | Description |
+|---|---|---|
+| `certificate` | Text | → Certificate in PEM format, or the raw DER content |
+| `names` | Text array | ← Field names, in the order of the table below |
+| `values` | Text array | ← Field values, in the same order as `names` |
+| Result | — | None: the results are returned in the two arrays |
+
+### Description
+
+`PARSE CERTIFICATE` decodes the certificate and fills the two arrays with 13 parallel name/value pairs. Both arrays always have 13 elements (element 0 is unused, as usual in 4D), and both are resized to that size: any previous contents are replaced.
+
+| Element | `names` | `values` | Example |
+|---|---|---|---|
+| 1 | `version` | X.509 version, without the leading `v` | `3` |
+| 2 | `serial` | Serial number, uppercase hexadecimal with no leading zeros | `D02174B20182B956` |
+| 3 | `subject` | Subject, in OpenSSL's one-line format | `C=US, ST=Ohio, O=Lucas County Coroners Office, CN=devpress.lcco.co.lucas.oh.us` |
+| 4 | `issuer` | Issuer, in the same format | `C=US, ST=Ohio, O=Lucas County Coroners Office, CN=devpress.lcco.co.lucas.oh.us` |
+| 5 | `emailAddress` | `emailAddress` of the subject; empty if there is none | `admin@lcco.co.lucas.oh.us` |
+| 6 | `notBefore` | Start of the validity period | `Mar  5 17:34:03 2021 GMT` |
+| 7 | `notAfter` | End of the validity period | `Mar  3 17:34:03 2031 GMT` |
+| 8 | `signatureAlgorithm` | Signature algorithm of the certificate | `sha256WithRSAEncryption` |
+| 9 | `subjectAltName` | Subject Alternative Name entries, comma separated; empty if the extension is absent | `DNS:example.com, IP Address:127.0.0.1, email:foo@example.com, URI:https://example.com/x` |
+| 10 | `publicKey` | Public key in PEM format (`-----BEGIN PUBLIC KEY-----`, SubjectPublicKeyInfo) | — |
+| 11 | `modulus` | RSA modulus, uppercase hexadecimal; empty for EC, Ed25519 and other non-RSA keys | `D02174B2…` |
+| 12 | `fingerprintSHA1` | SHA-1 fingerprint of the DER certificate, uppercase, colon separated | `AD:97:61:73:…` |
+| 13 | `fingerprintSHA256` | SHA-256 fingerprint, same format | `96:55:2A:77:…` |
+
+Details worth knowing:
+
+- **Formats follow OpenSSL**, so the values compare directly with the `openssl x509` command line: `-serial`, `-subject`, `-issuer`, `-startdate`, `-enddate`, `-pubkey`, `-modulus`, `-fingerprint -sha1` / `-sha256`. `subjectAltName` is the one-line form that appears in the `-text` report, after `X509v3 Subject Alternative Name`.
+- **Subject and issuer** use the `C=US, ST=Ohio, CN=…` layout (`XN_FLAG_ONELINE`-style, no spaces around `=`), the default of the `openssl x509` command. Non-ASCII values (Japanese, accented names, …) are returned as UTF-8 `Text`.
+- **`version`** is the human version (`3`), not the raw ASN.1 value (`2`).
+- **Fingerprints** are computed on the DER encoding, as `openssl x509 -fingerprint` does; `SHA1` here is not a signature algorithm, only the classic way of identifying a certificate.
+- **`publicKey`** is the SubjectPublicKeyInfo (`-----BEGIN PUBLIC KEY-----`) for every key type, not the PKCS#1 `-----BEGIN RSA PUBLIC KEY-----` form that [MAKE CERTIFICATE](#make-certificate) returns.
+- **Empty values are not errors.** `emailAddress` is empty when the subject has no `emailAddress` field; `subjectAltName` is empty when the certificate has no such extension; `modulus` is empty for non-RSA keys.
+- If `certificate` holds no X.509 certificate (empty text, random text, a private key, a CSR, …), both arrays are emptied (0 elements).
+- Like [CERTIFICATE TO TEXT](#certificate-to-text), the command only decodes; it does not check the dates, the signature or the chain.
+
+### Example
+
+```4d
+var $cert; $subject; $serial; $end : Text
+ARRAY TEXT($names; 0)
+ARRAY TEXT($values; 0)
+
+$cert:=[Certificates]certificate
+
+PARSE CERTIFICATE($cert; $names; $values)
+
+If (Size of array($names)=0)
+	ALERT("The stored certificate can't be decoded.")
+Else
+	$subject:=$values{Find in array($names; "subject")}
+	$serial:=$values{Find in array($names; "serial")}
+	$end:=$values{Find in array($names; "notAfter")}
+	ALERT("Subject: "+$subject+"\rSerial: "+$serial+"\rValid until: "+$end)
+End if
+```
+
+Or loop over everything:
+
+```4d
+PARSE CERTIFICATE($cert; $names; $values)
+
+For ($i; 1; Size of array($names))
+	TRACE  // name: $names{$i}, value: $values{$i}
+End for
+```
+
+---
+
 ## Error handling & troubleshooting
 
 - **All outputs empty after [P12 TO PEM](#p12-to-pem)**: the password is wrong or the BLOB is not PKCS#12 data. The command can't tell you which.
@@ -215,7 +349,10 @@ End if
 - **A subject field is missing**: OpenSSL didn't recognise its name, or its key or value was empty. Use names such as `C`, `ST`, `L`, `O`, `OU`, `CN`, `emailAddress`.
 - **Garbled accented characters in the subject**: you are using `2.0.0` or older, which passed values as ASCII. Later builds store them as UTF-8.
 - **Browser rejects the self-signed certificate even after you trust it**: the certificate has no Subject Alternative Name extension. Use another tool if you need a browser-trusted development certificate.
-- **The private key is readable by anyone who gets the text**: both commands return it unencrypted. Store it with restricted access.
+- **Empty text after [CERTIFICATE TO TEXT](#certificate-to-text)**, or **no elements after [PARSE CERTIFICATE](#parse-certificate)**: the input is not an X.509 certificate. That includes an empty text, a private key, a certificate signing request, a `.p12` file passed directly (use [P12 TO PEM](#p12-to-pem) first) and text whose encoding changed the PEM header.
+- **A parsed value is empty although the certificate has it**: only the 13 fields listed above are returned. Values that live inside an extension the command doesn't know (key usage, extended key usage, CRL distribution points, …) are only visible in the [CERTIFICATE TO TEXT](#certificate-to-text) report.
+- **`modulus` is empty**: the key is not RSA (EC, Ed25519, …); those keys have no modulus. `publicKey` and the fingerprints are still returned.
+- **The private key is readable by anyone who gets the text**: the commands that return it do so unencrypted. Store it with restricted access.
 - **Plugin not loaded on Apple silicon**: the `2.0.0` release is Intel-only; use a later release, or run 4D under Rosetta.
 
 ---
@@ -233,4 +370,12 @@ ARRAY TEXT($v;0)
 APPEND TO ARRAY($k;"CN")
 APPEND TO ARRAY($v;"127.0.0.1")
 MAKE CERTIFICATE(SHA256; 2048; 365; $k; $v; $csr; $certPEM; $pubPEM; $keyPEM)
+
+// certificate -> `openssl x509 -noout -text` report
+CERTIFICATE TO TEXT($certPEM; $text)
+
+// certificate -> name/value arrays
+ARRAY TEXT($names; 0)
+ARRAY TEXT($values; 0)
+PARSE CERTIFICATE($certPEM; $names; $values)
 ```
