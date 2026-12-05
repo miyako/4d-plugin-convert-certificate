@@ -78,6 +78,8 @@ rm -rf "$OUT/include/openssl"
 cp -R "$WORK/arm64/install/include/openssl" "$OUT/include/openssl"
 
 lipo -info "$OUT/a/libcrypto.a"
-lipo "$OUT/a/libcrypto.a" -verify_arch arm64 x86_64
+# -verify_arch accepts one architecture per call
+lipo "$OUT/a/libcrypto.a" -verify_arch arm64
+lipo "$OUT/a/libcrypto.a" -verify_arch x86_64
 grep -q "OPENSSL_VERSION_TEXT.*\"OpenSSL $OPENSSL_VERSION " "$OUT/include/openssl/opensslv.h"
 echo "OpenSSL $OPENSSL_VERSION -> $OUT/a/libcrypto.a, $OUT/include/openssl"
